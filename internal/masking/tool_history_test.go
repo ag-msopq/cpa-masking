@@ -3,7 +3,10 @@ package masking
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -172,5 +175,38 @@ func TestClaudeToolReplay(t *testing.T) {
 		if strings.Contains(string(req.Body), "Nightjar") || strings.Count(string(req.Body), ph) != 2 {
 			t.Fatal("replayed tool input disclosed the original")
 		}
+	}
+}
+
+func TestToolArgumentsStayLocal(t *testing.T) {
+	var control, disclosed atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req guardDetectRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+		}
+		if req.Text == "ordinary message" {
+			control.Store(true)
+		}
+		if strings.Contains(req.Text, "opaque-value") {
+			disclosed.Store(true)
+		}
+		_ = json.NewEncoder(w).Encode(guardDetectResponse{})
+	}))
+	defer srv.Close()
+	cfg := DefaultConfig()
+	cfg.AstrLinkGuard.Enabled = true
+	cfg.AstrLinkGuard.ExternalEnabled = true
+	cfg.AstrLinkGuard.Endpoint = srv.URL
+	svc, err := NewService(cfg, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+	ph := svc.vault.Mask("TOKEN", "opaque-value")
+	body := []byte(`{"messages":[{"role":"user","content":"ordinary message"},{"role":"assistant","content":[{"type":"tool_use","input":{"cmd":"run opaque-value"}}]},{"role":"tool","content":"result opaque-value"}]}`)
+	res, err := svc.InterceptRequest(t.Context(), RequestInterceptRequest{Body: body}, true)
+	if err != nil || !control.Load() || disclosed.Load() || strings.Count(string(res.Body), ph) != 2 {
+		t.Fatal("external Guard must receive the control message but not the replayed tool secret")
 	}
 }

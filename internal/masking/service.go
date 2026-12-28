@@ -721,6 +721,11 @@ func (s *Service) InterceptRequest(ctx context.Context, req RequestInterceptRequ
 		guardAllowed := make([]bool, len(fields))
 		for i, field := range fields {
 			guardAllowed[i] = allowGuard && isMessageFieldPath(field.path)
+			// Newly collected tool arguments must not expand the set of fields
+			// sent to an external detector. Local Guard still scans them.
+			if redactor.guard.IsExternal() && isToolPath(field.path) && !strings.Contains(field.path, ".tool_result.") && !strings.HasSuffix(field.path, ".output") {
+				guardAllowed[i] = false
+			}
 		}
 		batch := redactor.redactBatchWithMeta(ctx, texts, guardAllowed, redactor.vault.knownToolSpans(fields))
 		guardCalled = batch.GuardCalled

@@ -259,6 +259,18 @@ func (r *Redactor) redactBatchWithMeta(ctx context.Context, texts []string, guar
 		eligible := guardAllowed == nil || i >= len(guardAllowed) || guardAllowed[i]
 		if eligible && r.cfg.AstrLinkGuard.Enabled && r.guard != nil && !rulesFullyCoverField(text, spans) {
 			guardIdx = append(guardIdx, i)
+			// Previously supported tool results still get external inference,
+			// but never send a replayed vault value. Preserve byte offsets for
+			// conversion of the returned spans back to the original text.
+			if r.guard.IsExternal() && known != nil && len(known[i]) > 0 {
+				safe := []byte(text)
+				for _, sp := range known[i] {
+					for j := sp.Start; j < sp.End; j++ {
+						safe[j] = ' '
+					}
+				}
+				text = string(safe)
+			}
 			guardTexts = append(guardTexts, text)
 		}
 	}
