@@ -722,7 +722,7 @@ func (s *Service) InterceptRequest(ctx context.Context, req RequestInterceptRequ
 		for i, field := range fields {
 			guardAllowed[i] = allowGuard && isMessageFieldPath(field.path)
 		}
-		batch := redactor.redactBatchWithMeta(ctx, texts, guardAllowed)
+		batch := redactor.redactBatchWithMeta(ctx, texts, guardAllowed, redactor.vault.knownToolSpans(fields))
 		guardCalled = batch.GuardCalled
 		guardDuration = batch.GuardDuration
 		for i, field := range fields {
@@ -780,7 +780,9 @@ func isMessageFieldPath(path string) bool {
 
 func decodeJSONObject(raw []byte) (map[string]any, bool) {
 	var root map[string]any
-	if err := json.Unmarshal(raw, &root); err != nil || root == nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if !json.Valid(raw) || dec.Decode(&root) != nil || root == nil {
 		return nil, false
 	}
 	return root, true
@@ -941,6 +943,22 @@ func (s *Service) restoreSSEChunk(st *streamRestoreState, chunk []byte) ([]byte,
 			continue
 		}
 
+		if len(st.pending) > 0 && bytes.Contains(payload, []byte("content_block_stop")) {
+			if stop, ok := decodeJSONObject(payload); ok && stop["type"] == "content_block_stop" {
+				slot := anthropicSlot(stop)
+				if held := st.pending[slot]; held != "" {
+					// A stop event has no text field. Emit a last delta before its event header.
+					extra, _ := json.Marshal(map[string]any{"type": "content_block_delta", "index": stop["index"], "delta": map[string]any{"type": "text_delta", "text": held}})
+					start := i
+					if i > 0 && bytes.HasPrefix(bytes.TrimSpace(lines[i-1]), []byte("event:")) {
+						start--
+					}
+					lines[start] = fmt.Appendf(nil, "event: content_block_delta\ndata: %s\n\n%s", extra, lines[start])
+					delete(st.pending, slot)
+					anyChanged = true
+				}
+			}
+		}
 		if newPayload, restored, changed, handled := s.restoreSSEJSONDelta(st, payload); handled {
 			totalRestored += restored
 			if changed {
@@ -963,9 +981,13 @@ func (s *Service) restoreSSEChunk(st *streamRestoreState, chunk []byte) ([]byte,
 	return bytes.Join(lines, []byte("\n")), totalRestored, true
 }
 
+func anthropicSlot(obj map[string]any) string {
+	return fmt.Sprintf("anthropic:%v", obj["index"])
+}
+
 func (s *Service) restoreSSEJSONDelta(st *streamRestoreState, payload []byte) ([]byte, int, bool, bool) {
-	var obj map[string]any
-	if err := json.Unmarshal(payload, &obj); err != nil {
+	obj, ok := decodeJSONObject(payload)
+	if !ok {
 		return payload, 0, false, false
 	}
 
@@ -982,7 +1004,11 @@ func (s *Service) restoreSSEJSONDelta(st *streamRestoreState, payload []byte) ([
 		combined := st.pending[slot] + str
 		delete(st.pending, slot)
 
-		restored, count := s.vault.RestoreText(combined)
+		restore := s.vault.RestoreText
+		if strings.HasPrefix(slot, "args:") {
+			restore = s.vault.restoreJSONFragment
+		}
+		restored, count := restore(combined)
 		totalRestored += count
 		emit, hold := splitTrailingPartialPlaceholder(restored)
 		if hold != "" {
@@ -1039,14 +1065,17 @@ func (s *Service) restoreSSEJSONDelta(st *streamRestoreState, payload []byte) ([
 	}
 
 	if delta, ok := obj["delta"].(map[string]any); ok {
+		if signedThinking(delta) {
+			return payload, 0, false, true
+		}
 		if text, ok := delta["text"].(string); ok {
-			if out, c := processText("anthropic:text", text); c {
+			if out, c := processText(anthropicSlot(obj), text); c {
 				delta["text"] = out
 				changed = true
 			}
 		}
 		if pj, ok := delta["partial_json"].(string); ok {
-			if out, c := processText("anthropic:partial_json", pj); c {
+			if out, c := processText("args:"+anthropicSlot(obj), pj); c {
 				delta["partial_json"] = out
 				changed = true
 			}
@@ -1054,7 +1083,11 @@ func (s *Service) restoreSSEJSONDelta(st *streamRestoreState, payload []byte) ([
 	}
 
 	if deltaStr, ok := obj["delta"].(string); ok {
-		if out, c := processText("delta", deltaStr); c {
+		slot := "delta"
+		if obj["type"] == "response.function_call_arguments.delta" {
+			slot = fmt.Sprintf("args:responses:%v", obj["output_index"])
+		}
+		if out, c := processText(slot, deltaStr); c {
 			obj["delta"] = out
 			changed = true
 		}
@@ -1115,7 +1148,7 @@ func (s *Service) restoreSSEJSONDelta(st *streamRestoreState, payload []byte) ([
 			}
 		}
 		if delta, ok := obj["delta"].(map[string]any); ok {
-			flushSlot("anthropic:text", delta, "text")
+			flushSlot(anthropicSlot(obj), delta, "text")
 		}
 	}
 
@@ -1189,7 +1222,19 @@ func collectRequestFields(root map[string]any, collect func(path, value string, 
 			if !ok {
 				continue
 			}
+			calls, _ := msgMap["tool_calls"].([]any)
+			for j, call := range calls {
+				tc, _ := call.(map[string]any)
+				fn, _ := tc["function"].(map[string]any)
+				collectToolField(fmt.Sprintf("messages[%d].tool_calls[%d].function", i, j), fn, "arguments", collect)
+			}
+			if fn, ok := msgMap["function_call"].(map[string]any); ok {
+				collectToolField(fmt.Sprintf("messages[%d].function_call", i), fn, "arguments", collect)
+			}
 			prefix := fmt.Sprintf("messages[%d].content", i)
+			if msgMap["role"] == "tool" {
+				prefix = fmt.Sprintf("messages[%d].tool_result.content", i)
+			}
 			switch content := msgMap["content"].(type) {
 			case string:
 				collect(prefix, content, func(out string) { msgMap["content"] = out })
@@ -1209,10 +1254,12 @@ func collectRequestFields(root map[string]any, collect func(path, value string, 
 				if !ok {
 					continue
 				}
-				if itemType, _ := itemMap["type"].(string); itemType == "function_call_output" {
-					if outStr, ok := itemMap["output"].(string); ok {
-						collect(fmt.Sprintf("input[%d].output", i), outStr, func(out string) { itemMap["output"] = out })
-					}
+				switch itemMap["type"] {
+				case "function_call":
+					collectToolField(fmt.Sprintf("input[%d]", i), itemMap, "arguments", collect)
+					continue
+				case "function_call_output":
+					collectToolField(fmt.Sprintf("input[%d]", i), itemMap, "output", collect)
 					continue
 				}
 				prefix := fmt.Sprintf("input[%d].content", i)
@@ -1254,15 +1301,19 @@ func collectContentBlocks(prefix string, blocks []any, collect func(path, value 
 			continue
 		}
 		blockType, _ := bMap["type"].(string)
-		if blockType == "thinking" || blockType == "redacted_thinking" || blockType == "image" || blockType == "image_url" || blockType == "tool_use" {
+		if blockType == "thinking" || blockType == "redacted_thinking" || blockType == "image" || blockType == "image_url" {
+			continue
+		}
+		if blockType == "tool_use" {
+			collectToolField(fmt.Sprintf("%s[%d]", prefix, i), bMap, "input", collect)
 			continue
 		}
 		if blockType == "tool_result" {
 			switch content := bMap["content"].(type) {
 			case string:
-				collect(fmt.Sprintf("%s[%d].content", prefix, i), content, func(out string) { bMap["content"] = out })
+				collect(fmt.Sprintf("%s[%d].tool_result.content", prefix, i), content, func(out string) { bMap["content"] = out })
 			case []any:
-				collectContentBlocks(fmt.Sprintf("%s[%d].content", prefix, i), content, collect)
+				collectContentBlocks(fmt.Sprintf("%s[%d].tool_result.content", prefix, i), content, collect)
 			}
 			continue
 		}
@@ -1280,6 +1331,15 @@ func collectGeminiParts(prefix string, parts []any, collect func(path, value str
 		}
 		if thought, _ := pMap["thought"].(bool); thought {
 			continue
+		}
+		for _, key := range []string{"functionCall", "function_call", "functionResponse", "function_response"} {
+			if fn, ok := pMap[key].(map[string]any); ok {
+				field := "args"
+				if key == "functionResponse" || key == "function_response" {
+					field = "response"
+				}
+				collectToolField(fmt.Sprintf("%s[%d].%s", prefix, i, key), fn, field, collect)
+			}
 		}
 		if text, ok := pMap["text"].(string); ok {
 			collect(fmt.Sprintf("%s[%d].text", prefix, i), text, func(out string) { pMap["text"] = out })
