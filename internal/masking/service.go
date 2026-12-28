@@ -132,6 +132,7 @@ type PreviewResult struct {
 type streamRestoreState struct {
 	mu      sync.Mutex
 	pending map[string]string
+	header  []byte // SSE fields preceding a possible block stop
 }
 
 // Service coordinates request redaction, response/SSE restoration, config persistence,
@@ -853,7 +854,7 @@ func (s *Service) InterceptStreamChunk(_ context.Context, req StreamChunkInterce
 	if !changed {
 		return StreamChunkInterceptResponse{}, nil
 	}
-	return StreamChunkInterceptResponse{Body: out}, nil
+	return StreamChunkInterceptResponse{Body: out, DropChunk: len(out) == 0}, nil
 }
 
 // HandleRequestComplete cleans up per-request streaming state and persists its request record.
@@ -918,6 +919,14 @@ func (s *Service) getStreamState(requestID string) *streamRestoreState {
 }
 
 func (s *Service) restoreSSEChunk(st *streamRestoreState, chunk []byte) ([]byte, int, bool) {
+	// While a Claude text suffix is held, retain an unfinished SSE header
+	// across hook calls. The final delta must precede every field of the
+	// stop event, including comments and id, not merely its data line.
+	resumed := len(st.header) > 0
+	if resumed {
+		chunk = append(st.header, chunk...)
+		st.header = nil
+	}
 	trimmed := bytes.TrimSpace(chunk)
 	if len(trimmed) > 0 && trimmed[0] == '{' {
 		// Bare stream records use newline separation, not SSE headers.
@@ -938,10 +947,14 @@ func (s *Service) restoreSSEChunk(st *streamRestoreState, chunk []byte) ([]byte,
 	}
 
 	lines := bytes.Split(chunk, []byte("\n"))
-	anyChanged := false
+	anyChanged := resumed
+	eventStart := 0
 	totalRestored := 0
 
 	for i, line := range lines {
+		if i < len(lines)-1 && (len(line) == 0 || bytes.Equal(line, []byte("\r"))) {
+			eventStart = i + 1
+		}
 		trimmed := bytes.TrimSpace(line)
 		if !bytes.HasPrefix(trimmed, []byte("data:")) {
 			continue
@@ -952,13 +965,10 @@ func (s *Service) restoreSSEChunk(st *streamRestoreState, chunk []byte) ([]byte,
 		}
 
 		if extra := flushClaudeText(st, payload); extra != nil {
-			start := i
-			if i > 0 && bytes.HasPrefix(bytes.TrimSpace(lines[i-1]), []byte("event:")) {
-				start--
-			}
-			lines[start] = fmt.Appendf(nil, "event: content_block_delta\ndata: %s\n\n%s", extra, lines[start])
+			lines[eventStart] = fmt.Appendf(nil, "event: content_block_delta\ndata: %s\n\n%s", extra, lines[eventStart])
 			anyChanged = true
 		}
+		eventStart = i + 1
 		if newPayload, restored, changed, handled := s.restoreSSEJSONDelta(st, payload); handled {
 			totalRestored += restored
 			if changed {
@@ -975,6 +985,21 @@ func (s *Service) restoreSSEChunk(st *streamRestoreState, chunk []byte) ([]byte,
 		}
 	}
 
+	if eventStart < len(lines) && len(st.pending) > 0 {
+		for slot := range st.pending {
+			if !strings.HasPrefix(slot, "anthropic:") {
+				continue
+			}
+			tail := bytes.Join(lines[eventStart:], []byte("\n"))
+			if len(tail) > 0 && len(tail) <= 64<<10 {
+				st.header = bytes.Clone(tail)
+				lines = lines[:eventStart+1]
+				lines[eventStart] = nil
+				anyChanged = true
+			}
+			break
+		}
+	}
 	if !anyChanged {
 		return chunk, totalRestored, false
 	}

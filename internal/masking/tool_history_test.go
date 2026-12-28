@@ -271,3 +271,40 @@ func TestBareClaudeStop(t *testing.T) {
 		}
 	}
 }
+
+func TestClaudeStopEventFraming(t *testing.T) {
+	svc := toolService(t)
+	svc.vault.Mask("TOKEN", "example")
+	const first = "event: content_block_delta\ndata: " + `{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"end{"}}` + "\n\n"
+	const data = `data: {"type":"content_block_stop","index":1}` + "\n\n"
+	const header = "event: content_block_stop\n"
+	for i, parts := range [][]string{{first, header + ": comment\n" + data}, {first, header + "id: 42\n" + data}, {first, header, data}, {first + "id: 42\n" + header, ": comment\n", data}, {first + header + data}} {
+		var stream strings.Builder
+		for j, part := range parts {
+			res, err := svc.InterceptStreamChunk(t.Context(), StreamChunkInterceptRequest{RequestID: fmt.Sprint(i), ChunkIndex: j, Body: []byte(part)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.DropChunk {
+				continue
+			}
+			if len(res.Body) > 0 {
+				stream.Write(res.Body)
+			} else {
+				stream.WriteString(part)
+			}
+		}
+		events := strings.Split(stream.String(), "\n\n")
+		if len(events) != 4 || events[3] != "" || events[2]+"\n\n" != strings.TrimPrefix(strings.Join(parts, ""), first) {
+			t.Fatalf("case %d: stop framing changed", i)
+		}
+		for j, name := range []string{"content_block_delta", "content_block_delta", "content_block_stop"} {
+			if strings.Count(events[j], "event:") != 1 || !strings.Contains(events[j], "event: "+name+"\n") {
+				t.Fatalf("case %d event %d: wrong event name", i, j)
+			}
+		}
+		if !strings.Contains(events[0], `"text":"end"`) || !strings.Contains(events[1], `"text":"{"`) {
+			t.Fatal("wrong text order")
+		}
+	}
+}
